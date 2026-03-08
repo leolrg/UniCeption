@@ -79,6 +79,7 @@ class MultiViewTransformerInput(InfoSharingInput):
 
     features: List[Float[Tensor, "batch input_embed_dim feat_height feat_width"]]
     additional_input_tokens: Optional[Float[Tensor, "batch input_embed_dim num_additional_tokens"]] = None
+    modality_ids: Optional[Tensor] = None
 
 
 @dataclass

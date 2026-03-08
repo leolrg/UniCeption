@@ -50,6 +50,11 @@ class MultiViewGlobalAttentionTransformer(UniCeptionInfoSharingBase):
         use_entropy_scaling: bool = False,
         base_token_count_for_entropy_scaling: int = 444,
         entropy_scaling_growth_factor: float = 1.4,
+        use_modality_embedding: bool = False,
+        modality_vocab: Optional[List[str]] = None,
+        zero_init_rgb_modality_embedding: bool = True,
+        force_zero_rgb_modality_embedding: bool = False,
+        modality_embedding_init: str = "xavier_uniform",
         pretrained_checkpoint_path: Optional[str] = None,
         gradient_checkpointing: bool = False,
         *args,
@@ -110,8 +115,30 @@ class MultiViewGlobalAttentionTransformer(UniCeptionInfoSharingBase):
         self.use_entropy_scaling = use_entropy_scaling
         self.base_token_count_for_entropy_scaling = base_token_count_for_entropy_scaling
         self.entropy_scaling_growth_factor = entropy_scaling_growth_factor
+        self.use_modality_embedding = use_modality_embedding
+        self.modality_vocab = list(modality_vocab or [])
+        self.zero_init_rgb_modality_embedding = zero_init_rgb_modality_embedding
+        self.force_zero_rgb_modality_embedding = force_zero_rgb_modality_embedding
+        self.modality_embedding_init = modality_embedding_init
         self.pretrained_checkpoint_path = pretrained_checkpoint_path
         self.gradient_checkpointing = gradient_checkpointing
+
+        if self.use_modality_embedding:
+            if not self.modality_vocab:
+                raise ValueError("modality_vocab must be non-empty when use_modality_embedding=True.")
+            if len(set(self.modality_vocab)) != len(self.modality_vocab):
+                raise ValueError("modality_vocab must not contain duplicate entries.")
+            self.modality_to_idx = {modality: idx for idx, modality in enumerate(self.modality_vocab)}
+            self.rgb_modality_idx = self.modality_to_idx.get("rgb")
+            if (self.zero_init_rgb_modality_embedding or self.force_zero_rgb_modality_embedding) and (
+                self.rgb_modality_idx is None
+            ):
+                raise ValueError("modality_vocab must contain 'rgb' when RGB modality handling is enabled.")
+            self.modality_embedding = nn.Embedding(len(self.modality_vocab), self.dim)
+        else:
+            self.modality_to_idx = {}
+            self.rgb_modality_idx = None
+            self.modality_embedding = None
 
         # Initialize the projection layer for input embeddings
         if self.input_embed_dim != self.dim:
@@ -175,7 +202,15 @@ class MultiViewGlobalAttentionTransformer(UniCeptionInfoSharingBase):
                 f"Loading pretrained multi-view global-attention transformer weights from {self.pretrained_checkpoint_path} ..."
             )
             ckpt = torch.load(self.pretrained_checkpoint_path, weights_only=False)
-            print(self.load_state_dict(ckpt["model"]))
+            load_result = self.load_state_dict(ckpt["model"], strict=False)
+            expected_missing_keys = {"modality_embedding.weight"} if self.use_modality_embedding else set()
+            missing_keys = set(load_result.missing_keys)
+            if load_result.unexpected_keys or missing_keys - expected_missing_keys:
+                raise RuntimeError(
+                    "Unexpected checkpoint mismatch while loading global-attention transformer: "
+                    f"missing={load_result.missing_keys}, unexpected={load_result.unexpected_keys}"
+                )
+            print(load_result)
 
         # Apply gradient checkpointing if enabled
         if self.gradient_checkpointing:
@@ -198,6 +233,7 @@ class MultiViewGlobalAttentionTransformer(UniCeptionInfoSharingBase):
         "Initialize weights of the transformer."
         # Linears and layer norms
         self.apply(self._init_weights)
+        self._initialize_modality_embedding()
 
     def _init_weights(self, m):
         "Initialize the transformer linear and layer norm weights."
@@ -209,6 +245,155 @@ class MultiViewGlobalAttentionTransformer(UniCeptionInfoSharingBase):
         elif isinstance(m, nn.LayerNorm):
             nn.init.constant_(m.bias, 0)
             nn.init.constant_(m.weight, 1.0)
+
+    def _initialize_modality_embedding(self):
+        "Initialize the modality embedding table when enabled."
+        if not self.use_modality_embedding:
+            return
+
+        if self.modality_embedding_init == "xavier_uniform":
+            torch.nn.init.xavier_uniform_(self.modality_embedding.weight)
+        else:
+            raise ValueError(f"Unknown modality_embedding_init: {self.modality_embedding_init}")
+
+        if self.zero_init_rgb_modality_embedding and self.rgb_modality_idx is not None:
+            with torch.no_grad():
+                self.modality_embedding.weight[self.rgb_modality_idx].zero_()
+
+    def _apply_modality_embedding(
+        self,
+        multi_view_features: torch.Tensor,
+        model_input: MultiViewTransformerInput,
+        batch_size: int,
+        num_of_views: int,
+        num_of_tokens_per_view: int,
+    ) -> torch.Tensor:
+        "Add a per-view modality embedding to the projected transformer tokens."
+        if not self.use_modality_embedding:
+            return multi_view_features
+
+        assert model_input.modality_ids is not None, "modality_ids are required when use_modality_embedding=True"
+        assert model_input.modality_ids.shape == (
+            batch_size,
+            num_of_views,
+        ), f"Expected modality_ids shape {(batch_size, num_of_views)}, got {tuple(model_input.modality_ids.shape)}"
+
+        modality_ids = model_input.modality_ids.to(device=multi_view_features.device, dtype=torch.long)
+        modality_embeddings = self.modality_embedding(modality_ids)
+
+        if self.force_zero_rgb_modality_embedding:
+            keep_mask = (modality_ids != self.rgb_modality_idx).unsqueeze(-1)
+            modality_embeddings = modality_embeddings * keep_mask
+
+        modality_embeddings = modality_embeddings.repeat_interleave(num_of_tokens_per_view, dim=1)
+        num_view_tokens = num_of_views * num_of_tokens_per_view
+        view_features = multi_view_features[:, :num_view_tokens, :] + modality_embeddings
+
+        if multi_view_features.shape[1] == num_view_tokens:
+            return view_features
+
+        additional_features = multi_view_features[:, num_view_tokens:, :]
+        return torch.cat([view_features, additional_features], dim=1)
+
+    def _add_view_positional_encoding(
+        self,
+        multi_view_features: torch.Tensor,
+        batch_size: int,
+        num_of_views: int,
+        num_of_tokens_per_view: int,
+    ) -> torch.Tensor:
+        "Add the fixed per-view positional encodings to the projected transformer tokens."
+        num_view_tokens = num_of_views * num_of_tokens_per_view
+
+        ref_view_pe = self.view_pos_table[0].reshape(1, 1, self.dim).repeat(batch_size, num_of_tokens_per_view, 1)
+        ref_view_features = multi_view_features[:, :num_of_tokens_per_view, :] + ref_view_pe
+
+        if num_of_views > 1:
+            if self.use_rand_idx_pe_for_non_reference_views:
+                non_ref_view_pe_indices = torch.randint(
+                    low=1,
+                    high=self.max_num_views,
+                    size=(num_of_views - 1,),
+                    device=self.view_pos_table.device,
+                )
+            else:
+                non_ref_view_pe_indices = torch.arange(1, num_of_views, device=self.view_pos_table.device)
+
+            non_ref_view_pe = self.view_pos_table[non_ref_view_pe_indices]
+            non_ref_view_pe = non_ref_view_pe.reshape((1, num_of_views - 1, self.dim))
+            non_ref_view_pe = non_ref_view_pe.repeat_interleave(num_of_tokens_per_view, dim=1)
+            non_ref_view_pe = non_ref_view_pe.repeat(batch_size, 1, 1)
+            non_ref_view_features = multi_view_features[:, num_of_tokens_per_view:num_view_tokens, :] + non_ref_view_pe
+        else:
+            non_ref_view_features = multi_view_features[:, 0:0, :]
+
+        if multi_view_features.shape[1] == num_view_tokens:
+            return torch.cat([ref_view_features, non_ref_view_features], dim=1)
+
+        additional_features = multi_view_features[:, num_view_tokens:, :]
+        return torch.cat([ref_view_features, non_ref_view_features, additional_features], dim=1)
+
+    def _prepare_multi_view_tokens(
+        self, model_input: MultiViewTransformerInput
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], int, int, int, int, int]:
+        "Project and annotate multi-view features before transformer attention."
+        assert (
+            len(model_input.features) <= self.max_num_views
+        ), f"Expected less than {self.max_num_views} views, got {len(model_input.features)}"
+        assert all(
+            curr_view_features.shape[1] == self.input_embed_dim for curr_view_features in model_input.features
+        ), f"All views must have input dimension {self.input_embed_dim}"
+        assert all(
+            curr_view_features.ndim == 4 for curr_view_features in model_input.features
+        ), "All views must have 4 dimensions (N, C, H, W)"
+
+        multi_view_features = model_input.features
+        num_of_views = len(multi_view_features)
+        batch_size, _, height, width = multi_view_features[0].shape
+        num_of_tokens_per_view = height * width
+
+        multi_view_features = torch.stack(multi_view_features, dim=1)
+        multi_view_features = multi_view_features.permute(0, 1, 3, 4, 2)
+        multi_view_features = multi_view_features.reshape(
+            batch_size, num_of_views * height * width, self.input_embed_dim
+        ).contiguous()
+
+        num_additional_tokens = 0
+        if model_input.additional_input_tokens is not None:
+            additional_tokens = model_input.additional_input_tokens
+            assert additional_tokens.ndim == 3, "Additional tokens must have 3 dimensions (N, C, T)"
+            assert (
+                additional_tokens.shape[1] == self.input_embed_dim
+            ), f"Additional tokens must have input dimension {self.input_embed_dim}"
+            assert additional_tokens.shape[0] == batch_size, "Batch size mismatch for additional tokens"
+
+            num_additional_tokens = additional_tokens.shape[2]
+            additional_tokens = additional_tokens.permute(0, 2, 1).contiguous()
+            multi_view_features = torch.cat([multi_view_features, additional_tokens], dim=1)
+
+        multi_view_features = self.proj_embed(multi_view_features)
+        multi_view_features = self._apply_modality_embedding(
+            multi_view_features, model_input, batch_size, num_of_views, num_of_tokens_per_view
+        )
+
+        multi_view_positions = None
+        if self.custom_positional_encoding is not None:
+            multi_view_positions = self.position_getter(batch_size, height, width, multi_view_features.device)
+            multi_view_positions = multi_view_positions.repeat(1, num_of_views, 1)
+            if num_additional_tokens > 0:
+                additional_positions = torch.zeros(
+                    batch_size,
+                    num_additional_tokens,
+                    multi_view_positions.shape[-1],
+                    dtype=multi_view_positions.dtype,
+                    device=multi_view_positions.device,
+                )
+                multi_view_positions = torch.cat([multi_view_positions, additional_positions], dim=1)
+
+        multi_view_features = self._add_view_positional_encoding(
+            multi_view_features, batch_size, num_of_views, num_of_tokens_per_view
+        )
+        return multi_view_features, multi_view_positions, batch_size, num_of_views, height, width, num_of_tokens_per_view
 
     def forward(
         self,
@@ -227,92 +412,15 @@ class MultiViewGlobalAttentionTransformer(UniCeptionInfoSharingBase):
         Returns:
             MultiViewTransformerOutput: Output of the model post information sharing.
         """
-        # Check that the number of views matches the input and the features are of expected shape
-        assert (
-            len(model_input.features) <= self.max_num_views
-        ), f"Expected less than {self.max_num_views} views, got {len(model_input.features)}"
-        assert all(
-            curr_view_features.shape[1] == self.input_embed_dim for curr_view_features in model_input.features
-        ), f"All views must have input dimension {self.input_embed_dim}"
-        assert all(
-            curr_view_features.ndim == 4 for curr_view_features in model_input.features
-        ), "All views must have 4 dimensions (N, C, H, W)"
-
-        # Initialize the multi-view features from the model input and number of views for current input
-        multi_view_features = model_input.features
-        num_of_views = len(multi_view_features)
-        batch_size, _, height, width = multi_view_features[0].shape
-        num_of_tokens_per_view = height * width
-
-        # Stack the multi-view features (N, C, H, W) to (N, V, C, H, W) (assumes all V views have same shape)
-        multi_view_features = torch.stack(multi_view_features, dim=1)
-
-        # Resize the multi-view features from NVCHW to NLC, where L = V * H * W
-        multi_view_features = multi_view_features.permute(0, 1, 3, 4, 2)  # (N, V, H, W, C)
-        multi_view_features = multi_view_features.reshape(
-            batch_size, num_of_views * height * width, self.input_embed_dim
-        ).contiguous()
-
-        # Process additional input tokens if provided
-        if model_input.additional_input_tokens is not None:
-            additional_tokens = model_input.additional_input_tokens
-            assert additional_tokens.ndim == 3, "Additional tokens must have 3 dimensions (N, C, T)"
-            assert (
-                additional_tokens.shape[1] == self.input_embed_dim
-            ), f"Additional tokens must have input dimension {self.input_embed_dim}"
-            assert additional_tokens.shape[0] == batch_size, "Batch size mismatch for additional tokens"
-
-            # Reshape to channel-last format for transformer processing
-            additional_tokens = additional_tokens.permute(0, 2, 1).contiguous()  # (N, C, T) -> (N, T, C)
-
-            # Concatenate the additional tokens to the multi-view features
-            multi_view_features = torch.cat([multi_view_features, additional_tokens], dim=1)
-
-        # Project input features to the transformer dimension
-        multi_view_features = self.proj_embed(multi_view_features)
-
-        # Create patch positions for each view if custom positional encoding is used
-        if self.custom_positional_encoding is not None:
-            multi_view_positions = [
-                self.position_getter(batch_size, height, width, multi_view_features.device)
-            ] * num_of_views  # List of length V, where each tensor is (N, H * W, C)
-            multi_view_positions = torch.cat(multi_view_positions, dim=1)  # (N, V * H * W, C)
-        else:
-            multi_view_positions = [None] * num_of_views
-
-        # Add None positions for additional tokens if they exist
-        if model_input.additional_input_tokens is not None:
-            additional_tokens_positions = [None] * model_input.additional_input_tokens.shape[1]
-            multi_view_positions = multi_view_positions + additional_tokens_positions
-
-        # Add positional encoding for reference view (idx 0)
-        ref_view_pe = self.view_pos_table[0].clone().detach()
-        ref_view_pe = ref_view_pe.reshape((1, 1, self.dim))
-        ref_view_pe = ref_view_pe.repeat(batch_size, num_of_tokens_per_view, 1)
-        ref_view_features = multi_view_features[:, :num_of_tokens_per_view, :]
-        ref_view_features = ref_view_features + ref_view_pe
-
-        # Add positional encoding for non-reference views (sequential indices starting from idx 1 or random indices which are uniformly sampled)
-        if self.use_rand_idx_pe_for_non_reference_views:
-            non_ref_view_pe_indices = torch.randint(low=1, high=self.max_num_views, size=(num_of_views - 1,))
-        else:
-            non_ref_view_pe_indices = torch.arange(1, num_of_views)
-        non_ref_view_pe = self.view_pos_table[non_ref_view_pe_indices].clone().detach()
-        non_ref_view_pe = non_ref_view_pe.reshape((1, num_of_views - 1, self.dim))
-        non_ref_view_pe = non_ref_view_pe.repeat_interleave(num_of_tokens_per_view, dim=1)
-        non_ref_view_pe = non_ref_view_pe.repeat(batch_size, 1, 1)
-        non_ref_view_features = multi_view_features[
-            :, num_of_tokens_per_view : num_of_views * num_of_tokens_per_view, :
-        ]
-        non_ref_view_features = non_ref_view_features + non_ref_view_pe
-
-        # Concatenate the reference and non-reference view features
-        # Handle additional tokens (no view-based positional encoding for them)
-        if model_input.additional_input_tokens is not None:
-            additional_features = multi_view_features[:, num_of_views * num_of_tokens_per_view :, :]
-            multi_view_features = torch.cat([ref_view_features, non_ref_view_features, additional_features], dim=1)
-        else:
-            multi_view_features = torch.cat([ref_view_features, non_ref_view_features], dim=1)
+        (
+            multi_view_features,
+            multi_view_positions,
+            batch_size,
+            num_of_views,
+            height,
+            width,
+            num_of_tokens_per_view,
+        ) = self._prepare_multi_view_tokens(model_input)
 
         # Loop over the depth of the transformer
         for depth_idx in range(self.depth):
@@ -372,6 +480,11 @@ class MultiViewGlobalAttentionTransformerIFR(MultiViewGlobalAttentionTransformer
         use_entropy_scaling: bool = False,
         base_token_count_for_entropy_scaling: int = 444,
         entropy_scaling_growth_factor: float = 1.4,
+        use_modality_embedding: bool = False,
+        modality_vocab: Optional[List[str]] = None,
+        zero_init_rgb_modality_embedding: bool = True,
+        force_zero_rgb_modality_embedding: bool = False,
+        modality_embedding_init: str = "xavier_uniform",
         pretrained_checkpoint_path: str = None,
         indices: Optional[Union[int, List[int]]] = None,
         norm_intermediate: bool = True,
@@ -443,6 +556,11 @@ class MultiViewGlobalAttentionTransformerIFR(MultiViewGlobalAttentionTransformer
             use_entropy_scaling=use_entropy_scaling,
             base_token_count_for_entropy_scaling=base_token_count_for_entropy_scaling,
             entropy_scaling_growth_factor=entropy_scaling_growth_factor,
+            use_modality_embedding=use_modality_embedding,
+            modality_vocab=modality_vocab,
+            zero_init_rgb_modality_embedding=zero_init_rgb_modality_embedding,
+            force_zero_rgb_modality_embedding=force_zero_rgb_modality_embedding,
+            modality_embedding_init=modality_embedding_init,
             pretrained_checkpoint_path=pretrained_checkpoint_path,
             gradient_checkpointing=gradient_checkpointing,
             *args,
@@ -478,96 +596,18 @@ class MultiViewGlobalAttentionTransformerIFR(MultiViewGlobalAttentionTransformer
                 If intermediates_only is True, returns a list of intermediate outputs.
                 If intermediates_only is False, returns a tuple of final output and a list of intermediate outputs.
         """
-        # Check that the number of views matches the input and the features are of expected shape
-        assert (
-            len(model_input.features) <= self.max_num_views
-        ), f"Expected {self.num_views} views, got {len(model_input.features)}"
-        assert all(
-            curr_view_features.shape[1] == self.input_embed_dim for curr_view_features in model_input.features
-        ), f"All views must have input dimension {self.input_embed_dim}"
-        assert all(
-            curr_view_features.ndim == 4 for curr_view_features in model_input.features
-        ), "All views must have 4 dimensions (N, C, H, W)"
-
         # Get the indices of the intermediate features to return
         intermediate_multi_view_features = []
         take_indices, _ = feature_take_indices(self.depth, self.indices)
-
-        # Initialize the multi-view features from the model input and number of views for current input
-        multi_view_features = model_input.features
-        num_of_views = len(multi_view_features)
-        batch_size, _, height, width = multi_view_features[0].shape
-        num_of_tokens_per_view = height * width
-
-        # Stack the multi-view features (N, C, H, W) to (N, V, C, H, W) (assumes all V views have same shape)
-        multi_view_features = torch.stack(multi_view_features, dim=1)
-
-        # Resize the multi-view features from NVCHW to NLC, where L = V * H * W
-        multi_view_features = multi_view_features.permute(0, 1, 3, 4, 2)  # (N, V, H, W, C)
-        multi_view_features = multi_view_features.reshape(
-            batch_size, num_of_views * height * width, self.input_embed_dim
-        ).contiguous()
-
-        # Process additional input tokens if provided
-        if model_input.additional_input_tokens is not None:
-            additional_tokens = model_input.additional_input_tokens
-            assert additional_tokens.ndim == 3, "Additional tokens must have 3 dimensions (N, C, T)"
-            assert (
-                additional_tokens.shape[1] == self.input_embed_dim
-            ), f"Additional tokens must have input dimension {self.input_embed_dim}"
-            assert additional_tokens.shape[0] == batch_size, "Batch size mismatch for additional tokens"
-
-            # Reshape to channel-last format for transformer processing
-            additional_tokens = additional_tokens.permute(0, 2, 1).contiguous()  # (N, C, T) -> (N, T, C)
-
-            # Concatenate the additional tokens to the multi-view features
-            multi_view_features = torch.cat([multi_view_features, additional_tokens], dim=1)
-
-        # Project input features to the transformer dimension
-        multi_view_features = self.proj_embed(multi_view_features)
-
-        # Create patch positions for each view if custom positional encoding is used
-        if self.custom_positional_encoding is not None:
-            multi_view_positions = [
-                self.position_getter(batch_size, height, width, multi_view_features.device)
-            ] * num_of_views  # List of length V, where each tensor is (N, H * W, C)
-            multi_view_positions = torch.cat(multi_view_positions, dim=1)  # (N, V * H * W, C)
-        else:
-            multi_view_positions = [None] * num_of_views
-
-        # Add None positions for additional tokens if they exist
-        if model_input.additional_input_tokens is not None:
-            additional_tokens_positions = [None] * model_input.additional_input_tokens.shape[1]
-            multi_view_positions = multi_view_positions + additional_tokens_positions
-
-        # Add positional encoding for reference view (idx 0)
-        ref_view_pe = self.view_pos_table[0].clone().detach()
-        ref_view_pe = ref_view_pe.reshape((1, 1, self.dim))
-        ref_view_pe = ref_view_pe.repeat(batch_size, num_of_tokens_per_view, 1)
-        ref_view_features = multi_view_features[:, :num_of_tokens_per_view, :]
-        ref_view_features = ref_view_features + ref_view_pe
-
-        # Add positional encoding for non-reference views (sequential indices starting from idx 1 or random indices which are uniformly sampled)
-        if self.use_rand_idx_pe_for_non_reference_views:
-            non_ref_view_pe_indices = torch.randint(low=1, high=self.max_num_views, size=(num_of_views - 1,))
-        else:
-            non_ref_view_pe_indices = torch.arange(1, num_of_views)
-        non_ref_view_pe = self.view_pos_table[non_ref_view_pe_indices].clone().detach()
-        non_ref_view_pe = non_ref_view_pe.reshape((1, num_of_views - 1, self.dim))
-        non_ref_view_pe = non_ref_view_pe.repeat_interleave(num_of_tokens_per_view, dim=1)
-        non_ref_view_pe = non_ref_view_pe.repeat(batch_size, 1, 1)
-        non_ref_view_features = multi_view_features[
-            :, num_of_tokens_per_view : num_of_views * num_of_tokens_per_view, :
-        ]
-        non_ref_view_features = non_ref_view_features + non_ref_view_pe
-
-        # Concatenate the reference and non-reference view features
-        # Handle additional tokens (no view-based positional encoding for them)
-        if model_input.additional_input_tokens is not None:
-            additional_features = multi_view_features[:, num_of_views * num_of_tokens_per_view :, :]
-            multi_view_features = torch.cat([ref_view_features, non_ref_view_features, additional_features], dim=1)
-        else:
-            multi_view_features = torch.cat([ref_view_features, non_ref_view_features], dim=1)
+        (
+            multi_view_features,
+            multi_view_positions,
+            batch_size,
+            num_of_views,
+            height,
+            width,
+            num_of_tokens_per_view,
+        ) = self._prepare_multi_view_tokens(model_input)
 
         # Loop over the depth of the transformer
         for depth_idx in range(self.depth):
